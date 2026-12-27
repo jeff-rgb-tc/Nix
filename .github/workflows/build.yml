@@ -26,12 +26,59 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Extract project archive if supplied
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE=""
+          for candidate in \
+            "archives/Shadow-Strike_GitHub_Ready.zip" \
+            "Shadow-Strike_GitHub_Ready.zip" \
+            "archives/Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
+            "Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
+            "archives/Shadow-Strike_FULL_PROJECT.zip"; do
+            if [[ -f "$candidate" ]]; then ARCHIVE="$candidate"; break; fi
+          done
+          if [[ -z "$ARCHIVE" ]]; then
+            ARCHIVE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*shadow-strike*.zip' -not -path '*/.git/*' -print -quit || true)"
+          fi
+          if [[ -n "$ARCHIVE" ]]; then
+            mkdir -p .ci-extracted
+            unzip -q -o "$ARCHIVE" -d .ci-extracted
+            echo "Extracted: $ARCHIVE"
+          else
+            echo "No Shadow-Strike ZIP found; using repository files."
+          fi
+
+      - name: Locate Android Gradle project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=""
+          while IFS= read -r wrapper; do
+            candidate="$(dirname "$wrapper")"
+            if [[ -f "$candidate/settings.gradle" || -f "$candidate/settings.gradle.kts" ]]; then
+              ROOT="$candidate"
+              break
+            fi
+          done < <(find "$GITHUB_WORKSPACE" -type f -name gradlew -not -path '*/.git/*' -not -path '*/.gradle/*' -print)
+          if [[ -z "$ROOT" ]]; then
+            echo "::error::Android Gradle project not found. The archive currently contains source modules and assets, but not a complete Android app scaffold (gradlew, settings.gradle, app/build.gradle, AndroidManifest.xml and CMake configuration). Add the Android application scaffold, then rerun this workflow."
+            exit 1
+          fi
+          if [[ ! -f "$ROOT/app/build.gradle" && ! -f "$ROOT/app/build.gradle.kts" ]]; then
+            echo "::error::Gradle wrapper found at $ROOT, but app/build.gradle or app/build.gradle.kts is missing."
+            exit 1
+          fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Android project: $ROOT"
+
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -48,47 +95,6 @@ jobs:
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-
-      - name: Extract project archive if supplied
-        shell: bash
-        run: |
-          set -euo pipefail
-          ARCHIVE=""
-          for candidate in \
-            "archives/Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
-            "Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
-            "archives/Shadow-Strike_FULL_PROJECT.zip"; do
-            if [[ -f "$candidate" ]]; then ARCHIVE="$candidate"; break; fi
-          done
-          if [[ -n "$ARCHIVE" ]]; then
-            mkdir -p .ci-extracted
-            unzip -q "$ARCHIVE" -d .ci-extracted
-            echo "Extracted: $ARCHIVE"
-          else
-            echo "No project ZIP found; using repository files."
-          fi
-
-      - name: Locate Android Gradle project
-        id: locate
-        shell: bash
-        run: |
-          set -euo pipefail
-          ROOT=""
-          for candidate in "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/Shadow-Strike_Full_Project" "$GITHUB_WORKSPACE/.ci-extracted/Shadow-Strike_Full_Project"; do
-            if [[ -f "$candidate/gradlew" && -f "$candidate/settings.gradle" || -f "$candidate/settings.gradle.kts" ]]; then
-              ROOT="$candidate"; break
-            fi
-          done
-          if [[ -z "$ROOT" ]]; then
-            WRAPPER="$(find "$GITHUB_WORKSPACE" -type f -name gradlew -print -quit)"
-            if [[ -n "$WRAPPER" ]]; then ROOT="$(dirname "$WRAPPER")"; fi
-          fi
-          if [[ -z "$ROOT" ]]; then
-            echo "::error::Android Gradle project not found. The current Shadow-Strike archive contains source modules/assets but no gradlew, settings.gradle, app/build.gradle, AndroidManifest.xml or complete CMake project. Add the Android application scaffold before this workflow can produce an APK."
-            exit 1
-          fi
-          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
-          echo "Android project: $ROOT"
 
       - name: Build debug APK
         working-directory: ${{ steps.locate.outputs.root }}
