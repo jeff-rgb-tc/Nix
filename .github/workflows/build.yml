@@ -1,21 +1,106 @@
-name: Build APK
-on: [push, workflow_dispatch]
+name: Shadow-Strike Android CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '**'
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  build-android:
+    name: Extract sources and build Android APK
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
-      - run: unzip Nix.zip
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v3
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android build components
+        run: |
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
+          yes | sdkmanager --licenses
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          gradle-version: 8.2
-      - run: gradle assembleDebug --no-daemon
-        working-directory: Nix
-      - uses: actions/upload-artifact@v4
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Extract project archive if supplied
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE=""
+          for candidate in \
+            "archives/Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
+            "Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
+            "archives/Shadow-Strike_FULL_PROJECT.zip"; do
+            if [[ -f "$candidate" ]]; then ARCHIVE="$candidate"; break; fi
+          done
+          if [[ -n "$ARCHIVE" ]]; then
+            mkdir -p .ci-extracted
+            unzip -q "$ARCHIVE" -d .ci-extracted
+            echo "Extracted: $ARCHIVE"
+          else
+            echo "No project ZIP found; using repository files."
+          fi
+
+      - name: Locate Android Gradle project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT=""
+          for candidate in "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/Shadow-Strike_Full_Project" "$GITHUB_WORKSPACE/.ci-extracted/Shadow-Strike_Full_Project"; do
+            if [[ -f "$candidate/gradlew" && -f "$candidate/settings.gradle" || -f "$candidate/settings.gradle.kts" ]]; then
+              ROOT="$candidate"; break
+            fi
+          done
+          if [[ -z "$ROOT" ]]; then
+            WRAPPER="$(find "$GITHUB_WORKSPACE" -type f -name gradlew -print -quit)"
+            if [[ -n "$WRAPPER" ]]; then ROOT="$(dirname "$WRAPPER")"; fi
+          fi
+          if [[ -z "$ROOT" ]]; then
+            echo "::error::Android Gradle project not found. The current Shadow-Strike archive contains source modules/assets but no gradlew, settings.gradle, app/build.gradle, AndroidManifest.xml or complete CMake project. Add the Android application scaffold before this workflow can produce an APK."
+            exit 1
+          fi
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Android project: $ROOT"
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: Nix-apk
-          path: Nix/app/build/outputs/apk/debug/*.apk
+          name: Shadow-Strike-debug-apk
+          path: |
+            ${{ steps.locate.outputs.root }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
