@@ -1,11 +1,9 @@
-name: Shadow-Strike Android CI
+name: Shadow-Strike Android CI v3
 
 on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
-    paths:
-      - '**'
   pull_request:
     branches: [ main, master ]
 
@@ -18,63 +16,88 @@ concurrency:
 
 jobs:
   build-android:
-    name: Extract sources and build Android APK
+    name: Build Shadow-Strike Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project archive if supplied
+      - name: Identify active workflow revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Workflow: Shadow-Strike Android CI v3"
+          echo "Commit: $GITHUB_SHA"
+          echo "Repository: $GITHUB_REPOSITORY"
+          echo "Workspace: $GITHUB_WORKSPACE"
+          echo "Workflow file: $GITHUB_WORKFLOW"
+
+      - name: Extract the newest project archive
         shell: bash
         run: |
           set -euo pipefail
           ARCHIVE=""
           for candidate in \
+            "archives/Shadow-Strike_Android_Integrated_v2.zip" \
+            "Shadow-Strike_Android_Integrated_v2.zip" \
+            "archives/Shadow-Strike_Android_Integrated.zip" \
+            "Shadow-Strike_Android_Integrated.zip" \
+            "archives/Shadow-Strike_Android_Scaffold.zip" \
+            "Shadow-Strike_Android_Scaffold.zip" \
+            "archives/Shadow-Strike_GitHub_Ready_FIXED.zip" \
+            "Shadow-Strike_GitHub_Ready_FIXED.zip" \
             "archives/Shadow-Strike_GitHub_Ready.zip" \
-            "Shadow-Strike_GitHub_Ready.zip" \
-            "archives/Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
-            "Shadow-Strike_FULL_PROJECT_UPDATED.zip" \
-            "archives/Shadow-Strike_FULL_PROJECT.zip"; do
+            "Shadow-Strike_GitHub_Ready.zip"; do
             if [[ -f "$candidate" ]]; then ARCHIVE="$candidate"; break; fi
           done
-          if [[ -z "$ARCHIVE" ]]; then
-            ARCHIVE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*shadow-strike*.zip' -not -path '*/.git/*' -print -quit || true)"
-          fi
           if [[ -n "$ARCHIVE" ]]; then
-            mkdir -p .ci-extracted
-            unzip -q -o "$ARCHIVE" -d .ci-extracted
-            echo "Extracted: $ARCHIVE"
+            mkdir -p "$GITHUB_WORKSPACE/.ci-extracted"
+            unzip -q -o "$ARCHIVE" -d "$GITHUB_WORKSPACE/.ci-extracted"
+            echo "Selected archive: $ARCHIVE"
+            sha256sum "$ARCHIVE"
+            echo "Archive root entries:"
+            unzip -Z1 "$ARCHIVE" | sed -n '1,45p'
           else
-            echo "No Shadow-Strike ZIP found; using repository files."
+            echo "No project archive found; searching checked-out repository files."
           fi
 
-      - name: Locate Android Gradle project
+      - name: Locate Android project (archive first)
         id: locate
         shell: bash
         run: |
           set -euo pipefail
           ROOT=""
-          while IFS= read -r wrapper; do
-            candidate="$(dirname "$wrapper")"
-            if [[ -f "$candidate/settings.gradle" || -f "$candidate/settings.gradle.kts" ]]; then
-              ROOT="$candidate"
-              break
-            fi
-          done < <(find "$GITHUB_WORKSPACE" -type f -name gradlew -not -path '*/.git/*' -not -path '*/.gradle/*' -print)
+          SEARCH_ROOTS=("$GITHUB_WORKSPACE/.ci-extracted" "$GITHUB_WORKSPACE")
+          for search_root in "${SEARCH_ROOTS[@]}"; do
+            [[ -d "$search_root" ]] || continue
+            while IFS= read -r settings; do
+              candidate="$(dirname "$settings")"
+              if [[ ( -f "$candidate/settings.gradle" || -f "$candidate/settings.gradle.kts" ) && \
+                    ( -f "$candidate/app/build.gradle" || -f "$candidate/app/build.gradle.kts" ) && \
+                    -f "$candidate/app/src/main/AndroidManifest.xml" && \
+                    -f "$candidate/app/src/main/cpp/CMakeLists.txt" && \
+                    -f "$candidate/rust/Cargo.toml" ]]; then
+                ROOT="$candidate"
+                break 2
+              fi
+            done < <(find "$search_root" -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+                     -not -path '*/.git/*' -not -path '*/.gradle/*' -print)
+          done
           if [[ -z "$ROOT" ]]; then
-            echo "::error::Android Gradle project not found. The archive currently contains source modules and assets, but not a complete Android app scaffold (gradlew, settings.gradle, app/build.gradle, AndroidManifest.xml and CMake configuration). Add the Android application scaffold, then rerun this workflow."
-            exit 1
-          fi
-          if [[ ! -f "$ROOT/app/build.gradle" && ! -f "$ROOT/app/build.gradle.kts" ]]; then
-            echo "::error::Gradle wrapper found at $ROOT, but app/build.gradle or app/build.gradle.kts is missing."
+            echo "::error::CI v3: No complete Shadow-Strike project found. The selected ZIP must be extracted into .ci-extracted and contain settings.gradle, app/build.gradle, AndroidManifest.xml, CMakeLists.txt and rust/Cargo.toml."
+            echo "::group::Files found in workspace"
+            find "$GITHUB_WORKSPACE" -maxdepth 5 -type f | sort | head -250
+            echo "::endgroup::"
             exit 1
           fi
           echo "root=$ROOT" >> "$GITHUB_OUTPUT"
-          echo "Android project: $ROOT"
+          echo "Selected Android project: $ROOT"
+          echo "::group::Project structure"
+          find "$ROOT" -maxdepth 4 -type f | sort | head -200
+          echo "::endgroup::"
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -83,12 +106,16 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install Android build components
+      - name: Install Android NDK and CMake
+        shell: bash
         run: |
+          set -euo pipefail
           sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;27.2.12479018"
-          yes | sdkmanager --licenses
+          yes | sdkmanager --licenses >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: Set up Rust
+      - name: Set up Rust Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
@@ -96,17 +123,29 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Build debug APK
+      - name: Build Rust gameplay core for Android
         working-directory: ${{ steps.locate.outputs.root }}
         run: |
-          chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o app/src/main/jniLibs \
+            build --release --manifest-path rust/Cargo.toml
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.root }}
+        run: gradle --no-daemon --stacktrace assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Shadow-Strike-debug-apk
-          path: |
-            ${{ steps.locate.outputs.root }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.locate.outputs.root }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
